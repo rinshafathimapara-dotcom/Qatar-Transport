@@ -1,0 +1,323 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import maplibre, { type GeoJSONSource, type Map as MapLibreMap } from "maplibre-gl";
+import "maplibre-gl/dist/maplibre-gl.css";
+import { buildingsCollection, bundledBuildings, tileKeys, westBay,
+  type Bounds, type Building, type BuildingManifest, type Buildings, type Point } from "@/services/3d-map/buildings";
+import { minimumSolarElevation, qatarDateTime, qatarInstant, qatarZone, solarPosition } from "@/services/3d-map/solar";
+import type { calculateShadows } from "@/services/3d-map/shadows";
+import styles from "./qatar-map.module.css";
+
+const baseStyle = "https://tiles.openfreemap.org/styles/liberty";
+const dataRoot = "/qatar-buildings";
+const empty = buildingsCollection([]);
+const emptyShadow: ReturnType<typeof calculateShadows>["geometry"] = { type: "MultiPolygon" as const, coordinates: [] };
+const detailZoom = 14;
+const timeFormat = new Intl.DateTimeFormat("en-GB", { timeZone: qatarZone, timeStyle: "short" });
+const tileCache = new Map<string, Buildings>();
+
+async function getTile(key: string) {
+  const cached = tileCache.get(key);
+  if (cached) return cached;
+  const response = await fetch(`${dataRoot}/tiles/${key}.json`);
+  if (!response.ok) throw new Error("Building tile unavailable");
+  const tile = await response.json() as Buildings;
+  if (tileCache.size >= 128) tileCache.delete(tileCache.keys().next().value!);
+  tileCache.set(key, tile);
+  return tile;
+}
+
+function addLayers(map: MapLibreMap) {
+  map.addSource("qpath-buildings", { type: "geojson", data: empty, attribution:
+    'Building data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>' });
+  map.addSource("qpath-shadows", { type: "geojson", data: emptyShadow });
+  map.addLayer({ id: "qpath-shadow", type: "fill", source: "qpath-shadows",
+    paint: { "fill-color": "#373758", "fill-opacity": 0.38 } });
+  map.addLayer({ id: "qpath-outline", type: "fill", source: "qpath-buildings",
+    paint: { "fill-color": "#c4a27a", "fill-opacity": 0.72, "fill-outline-color": "#64472e" } });
+  map.addLayer({ id: "qpath-volume", type: "fill-extrusion", source: "qpath-buildings",
+    filter: ["in", ["get", "method"], ["literal", ["measured", "reported", "estimated"]]],
+    paint: { "fill-extrusion-color": ["match", ["get", "method"], "estimated", "#e0cfbb", "#f5eee5"],
+      "fill-extrusion-height": ["get", "height"], "fill-extrusion-base": ["get", "base"],
+      "fill-extrusion-opacity": 0.94 } });
+}
+
+export default function QatarMap({ initialClock }: { initialClock: ReturnType<typeof qatarDateTime> }) {
+  const container = useRef<HTMLDivElement>(null);
+  const map = useRef<MapLibreMap | null>(null);
+  const worker = useRef<Worker | null>(null);
+  const requestId = useRef(0);
+  const [styleVersion, setStyleVersion] = useState(0);
+  const [mapStatus, setMapStatus] = useState("");
+  const [basemap, setBasemap] = useState("Loading basemap…");
+  const [view, setView] = useState<{ bounds: Bounds; center: Point; zoom: number }>();
+  const [manifest, setManifest] = useState<BuildingManifest>();
+  const [dataStatus, setDataStatus] = useState("");
+  const [tileBuildings, setTileBuildings] = useState<Building[]>(bundledBuildings);
+  const [selected, setSelected] = useState<Building["properties"]>();
+  const [clock, setClock] = useState(initialClock);
+  const [playing, setPlaying] = useState(false);
+  const [is3d, setIs3d] = useState(true);
+  const [showShadows, setShowShadows] = useState(true);
+  const [shadowStatus, setShadowStatus] = useState("");
+  const [shadow, setShadow] = useState<typeof emptyShadow>(emptyShadow);
+  const [query, setQuery] = useState("");
+  const [locations, setLocations] = useState<{ id: string; name: string; latitude: number; longitude: number; category?: string; address?: string }[]>([]);
+  const [searchStatus, setSearchStatus] = useState("");
+  const search = useRef<AbortController | null>(null);
+  const sun = useMemo(() => solarPosition(qatarInstant(clock.day, clock.minute), view?.center ?? westBay),
+    [clock, view]);
+
+  useEffect(() => {
+    if (!container.current) return;
+    let instance: MapLibreMap;
+    try {
+      instance = new maplibre.Map({
+        container: container.current,
+        style: { version: 8, sources: {}, layers: [
+          { id: "background", type: "background", paint: { "background-color": "#e8e3d9" } },
+        ] },
+        center: westBay, zoom: 15.5, pitch: 54, bearing: -22, maxPitch: 65,
+        maxBounds: [[50.55, 24.4], [52.05, 26.52]],
+        attributionControl: { compact: true },
+      });
+    } catch {
+      setMapStatus("The map requires WebGL. Sunlight calculations are still available.");
+      return;
+    }
+    map.current = instance;
+    const controller = new AbortController();
+    const updateView = () => {
+      const bounds = instance.getBounds();
+      const center = instance.getCenter();
+      setView({ bounds: [bounds.getWest(), bounds.getSouth(), bounds.getEast(), bounds.getNorth()],
+        center: [center.lng, center.lat], zoom: instance.getZoom() });
+    };
+    instance.addControl(new maplibre.NavigationControl({ visualizePitch: true }), "top-right");
+    instance.on("moveend", updateView);
+    instance.on("style.load", () => {
+      addLayers(instance);
+      setStyleVersion(version => version + 1);
+    });
+    instance.on("click", event => {
+      const layers = ["qpath-volume", "qpath-outline"].filter(layer => instance.getLayer(layer));
+      if (!layers.length) return;
+      const feature = instance.queryRenderedFeatures(event.point, { layers })[0];
+      setSelected(feature?.properties as Building["properties"] | undefined);
+    });
+    updateView();
+    fetch(baseStyle, { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error("Basemap unavailable");
+        const style = await response.json();
+        if (controller.signal.aborted) return;
+        instance.once("style.load", () => setBasemap(""));
+        instance.setStyle(style, { diff: false });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setBasemap("Street basemap unavailable");
+      });
+    return () => {
+      controller.abort();
+      search.current?.abort();
+      instance.remove();
+      map.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${dataRoot}/manifest.json`, { signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) return;
+        const value = await response.json() as BuildingManifest;
+        if (value.version !== 1 || value.gridDegrees <= 0) throw new Error("Invalid manifest");
+        setManifest(value);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDataStatus("Imported building coverage could not be loaded.");
+      });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!view || !manifest || view.zoom < detailZoom) return;
+    let active = true;
+    // Pad for offscreen casters at the lowest modelled elevation.
+    const pad = manifest.maxHeight / Math.tan(minimumSolarElevation * Math.PI / 180) / 96000;
+    const [w, s, e, n] = view.bounds;
+    const keys = tileKeys([w - pad, s - pad, e + pad, n + pad], manifest.gridDegrees, manifest.tiles);
+    Promise.all(keys.map(getTile)).then(tiles => {
+      if (!active) return;
+      const unique = new Map(bundledBuildings.map(feature => [feature.properties.id, feature]));
+      for (const tile of tiles) {
+        for (const feature of tile.features) unique.set(feature.properties.id, feature);
+      }
+      setTileBuildings([...unique.values()]);
+      setDataStatus(keys.length ? "" : "No imported buildings intersect this view.");
+    }).catch(() => {
+      if (!active) return;
+      setTileBuildings(bundledBuildings);
+      setDataStatus("Some building tiles could not be loaded.");
+    });
+    return () => { active = false; };
+  }, [manifest, view]);
+
+  const detail = (view?.zoom ?? 15.5) >= detailZoom;
+  const buildings = useMemo(() => buildingsCollection(detail ? tileBuildings : []), [detail, tileBuildings]);
+
+  useEffect(() => {
+    try {
+      const instance = new Worker(new URL("../../services/3d-map/shadow.worker.ts", import.meta.url));
+      worker.current = instance;
+      instance.onmessage = ({ data }: MessageEvent<{
+        id: number; result?: ReturnType<typeof calculateShadows>; error?: string;
+      }>) => {
+        if (data.id !== requestId.current) return;
+        setShadow(data.result?.geometry ?? emptyShadow);
+        setShadowStatus(data.error ?? "");
+      };
+      instance.onerror = () => setShadowStatus("Shadow worker unavailable.");
+      return () => { instance.terminate(); worker.current = null; };
+    } catch {
+      setShadowStatus("Shadow worker unavailable.");
+    }
+  }, []);
+
+  useEffect(() => {
+    const id = ++requestId.current;
+    if (!showShadows || !detail || sun.status !== "daylight") return;
+    const timer = window.setTimeout(() => {
+      worker.current?.postMessage({ id, args: [buildings.features, sun, view?.center ?? westBay, view?.bounds] });
+    }, 85);
+    return () => window.clearTimeout(timer);
+  }, [buildings, detail, showShadows, sun, view]);
+
+  useEffect(() => {
+    const source = map.current?.getSource("qpath-buildings") as GeoJSONSource | undefined;
+    source?.setData(buildings);
+  }, [buildings, styleVersion]);
+
+  useEffect(() => {
+    const source = map.current?.getSource("qpath-shadows") as GeoJSONSource | undefined;
+    source?.setData(detail && showShadows && sun.status === "daylight" ? shadow : emptyShadow);
+    if (map.current?.getLayer("qpath-volume")) {
+      map.current.setLayoutProperty("qpath-volume", "visibility", is3d ? "visible" : "none");
+    }
+  }, [detail, is3d, shadow, showShadows, styleVersion, sun.status]);
+
+  useEffect(() => {
+    if (!playing) return;
+    const timer = window.setInterval(() => setClock(value => ({ ...value, minute: (value.minute + 5) % 1440 })), 250);
+    return () => window.clearInterval(timer);
+  }, [playing]);
+
+  async function findLocation(event: FormEvent) {
+    event.preventDefault();
+    if (query.trim().length < 2) return;
+    search.current?.abort();
+    const controller = new AbortController();
+    search.current = controller;
+    setSearchStatus("Searching…");
+    setLocations([]);
+    try {
+      const response = await fetch(`/api/geocode?q=${encodeURIComponent(query.trim())}`, { signal: controller.signal });
+      if (!response.ok) throw new Error("Geocoder unavailable");
+      const results = await response.json() as typeof locations;
+      setLocations(results.slice(0, 5));
+      setSearchStatus(results.length ? "" : "No matching locations.");
+    } catch {
+      if (!controller.signal.aborted) setSearchStatus("Location search unavailable.");
+    }
+  }
+
+  const known = buildings.features.filter(feature => feature.properties.height !== null).length;
+  const counts = manifest?.counts;
+  const total = counts ? Object.values(counts).reduce((sum, count) => sum + count, 0) : 1;
+  return (
+    <main className={styles.shell}>
+      <header className={styles.header}>
+        <Link href="/" className={styles.brand}>QPath <span>/</span> Journey planner</Link>
+        <h1>Qatar 3D map</h1>
+        <p>Explore building footprints and how sunlight changes across the day.</p>
+      </header>
+      <div className={styles.workspace}>
+        <section className={styles.mapPanel} aria-label="Interactive Qatar map">
+          <div className={styles.canvas} ref={container} />
+          <div className={styles.mapControls}>
+            <button onClick={() => {
+              setIs3d(!is3d);
+              map.current?.easeTo({ pitch: is3d ? 0 : 54 });
+            }}>{is3d ? "View 2D" : "View 3D"}</button>
+            <button onClick={() => map.current?.easeTo({ bearing: 0 })}>Face north</button>
+            <button onClick={() => map.current?.flyTo({ center: westBay, zoom: 15.5, pitch: is3d ? 54 : 0, bearing: -22 })}>Reset to West Bay</button>
+          </div>
+          {(mapStatus || basemap || !detail) && <div className={styles.mapNote}>
+            {mapStatus || basemap || "Zoom in to load building detail."}
+          </div>}
+        </section>
+        <aside className={styles.sidebar}>
+          <section>
+            <h2>Find a place</h2>
+            <form className={styles.search} onSubmit={findLocation}>
+              <input aria-label="Location in Qatar" placeholder="Search Qatar" value={query} onChange={event => setQuery(event.target.value)} />
+              <button type="submit">Search</button>
+            </form>
+            {searchStatus && <p role="status">{searchStatus}</p>}
+            {locations.length > 0 && <ul className={styles.results}>{locations.map(location =>
+              <li key={location.id}><button onClick={() => {
+                map.current?.flyTo({ center: [location.longitude, location.latitude], zoom: 15.5 });
+                setLocations([]);
+                setQuery(location.name);
+              }}>{location.name}{(location.category || location.address) &&
+                <small>{[location.category, location.address].filter(Boolean).join(" · ")}</small>}</button></li>)}</ul>}
+          </section>
+          <section>
+            <h2>Sunlight <small>Qatar time</small></h2>
+            <label className={styles.date}>Date <input type="date" min="1900-01-01" max="2100-12-31"
+              value={clock.day} onChange={event => {
+                if (event.target.value && event.target.validity.valid) {
+                  setClock({ ...clock, day: event.target.value });
+                }
+              }} /></label>
+            <label className={styles.slider}>Time <strong>{timeFormat.format(qatarInstant(clock.day, clock.minute))}</strong>
+              <input type="range" min="0" max="1439" value={clock.minute}
+                onChange={event => setClock({ ...clock, minute: +event.target.value })} />
+            </label>
+            <div className={styles.buttons}>
+              <button onClick={() => setPlaying(!playing)}>{playing ? "Pause" : "Play day"}</button>
+              <button onClick={() => { setPlaying(false); setClock(qatarDateTime(new Date())); }}>Now</button>
+            </div>
+            <dl className={styles.stats}>
+              <div><dt>Sunrise</dt><dd>{sun.sunrise ? timeFormat.format(sun.sunrise) : "—"}</dd></div>
+              <div><dt>Sunset</dt><dd>{sun.sunset ? timeFormat.format(sun.sunset) : "—"}</dd></div>
+              <div><dt>Elevation</dt><dd>{sun.elevation.toFixed(1)}°</dd></div>
+              <div><dt>Azimuth</dt><dd>{sun.azimuth.toFixed(1)}°</dd></div>
+            </dl>
+            <label className={styles.checkbox}><input type="checkbox" checked={showShadows}
+              onChange={event => setShowShadows(event.target.checked)} /> Show estimated shadows</label>
+            <p role="status">{shadowStatus || (sun.status === "night" ? "Sun below the horizon." :
+              sun.status === "low-sun" ? "Shadows are omitted below 5° solar elevation." :
+              !detail ? "Zoom in to calculate shadows." :
+              !known ? "No known building heights in this view." : "Flat-ground estimates based on available heights.")}</p>
+          </section>
+          <section>
+            <h2>Building data</h2>
+            <p>{total.toLocaleString()} source footprint{total === 1 ? "" : "s"} · {(counts?.unknown ?? 1).toLocaleString()} without heights</p>
+            <p>{manifest ? "Imported OSM extract" : "Bundled City Center Doha outline"} · {known} usable heights loaded</p>
+            {counts && <p>{counts.measured} measured · {counts.reported} reported · {counts.estimated} estimated</p>}
+            {dataStatus && <p role="status">{dataStatus}</p>}
+            {selected ? <>
+              <h3>{selected.name || "Building"}</h3>
+              <p>{selected.method === "unknown" ? "Height unknown" : `${selected.height} m · ${selected.method}`}</p>
+              <p><a href={selected.sourceUrl} target="_blank" rel="noreferrer">{selected.dataset} {selected.sourceId}</a>
+                {" · "}{selected.license}</p>
+            </> : <p>Select a building to see its source and height.</p>}
+          </section>
+        </aside>
+      </div>
+    </main>
+  );
+}
