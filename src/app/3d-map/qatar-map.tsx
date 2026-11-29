@@ -116,6 +116,7 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   const [selected, setSelected] = useState<Building["properties"]>();
   const [clock, setClock] = useState({ ...initialClock, minute: 9 * 60 });
   const [playing, setPlaying] = useState(false);
+  const playbackStart = useRef(0);
   const [is3d, setIs3d] = useState(true);
   const [showShadows, setShowShadows] = useState(true);
   const [shadowStatus, setShadowStatus] = useState("");
@@ -323,9 +324,10 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
     };
     // Draw projected pieces immediately. Merge overlapping pieces once the time settles.
     submit(false);
+    if (playing) return;
     const timer = window.setTimeout(() => submit(true), 220);
     return () => window.clearTimeout(timer);
-  }, [casters, detail, showShadows, sun, view]);
+  }, [casters, detail, playing, showShadows, sun, view]);
 
   useEffect(() => {
     const source = map.current?.getSource("qpath-buildings") as GeoJSONSource | undefined;
@@ -346,11 +348,39 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
     }
   }, [is3d, manifest, styleVersion]);
 
+  const firstMinute = sun.sunrise ? qatarDateTime(sun.sunrise).minute : 360;
+  const lastMinute = sun.sunset ? qatarDateTime(sun.sunset).minute : 1080;
+
   useEffect(() => {
     if (!playing) return;
-    const timer = window.setInterval(() => setClock(value => ({ ...value, minute: (value.minute + 5) % 1440 })), 250);
-    return () => window.clearInterval(timer);
-  }, [playing]);
+    const start = performance.now();
+    const startMinute = playbackStart.current;
+    const minutesPerMs = (lastMinute - firstMinute) / 12000;
+    let displayed = startMinute;
+    let frame = 0;
+    const advance = (now: number) => {
+      const minute = Math.min(lastMinute, startMinute + Math.floor((now - start) * minutesPerMs));
+      if (minute !== displayed) {
+        displayed = minute;
+        setClock(value => ({ ...value, minute }));
+      }
+      if (minute < lastMinute) frame = requestAnimationFrame(advance);
+      else setPlaying(false);
+    };
+    frame = requestAnimationFrame(advance);
+    return () => cancelAnimationFrame(frame);
+  }, [playing, firstMinute, lastMinute]);
+
+  function togglePlayback() {
+    if (playing) {
+      setPlaying(false);
+      return;
+    }
+    const minute = clock.minute < firstMinute || clock.minute >= lastMinute ? firstMinute : clock.minute;
+    playbackStart.current = minute;
+    setClock({ ...clock, minute });
+    setPlaying(true);
+  }
 
   async function findLocation(event: FormEvent) {
     event.preventDefault();
@@ -421,15 +451,19 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
             <label className={styles.date}>Date <input type="date" min="1900-01-01" max="2100-12-31"
               value={clock.day} onChange={event => {
                 if (event.target.value && event.target.validity.valid) {
+                  setPlaying(false);
                   setClock({ ...clock, day: event.target.value });
                 }
               }} /></label>
             <label className={styles.slider}>Time <strong>{timeFormat.format(qatarInstant(clock.day, clock.minute))}</strong>
               <input type="range" min="0" max="1439" value={clock.minute}
-                onChange={event => setClock({ ...clock, minute: +event.target.value })} />
+                onChange={event => {
+                  setPlaying(false);
+                  setClock({ ...clock, minute: +event.target.value });
+                }} />
             </label>
             <div className={styles.buttons}>
-              <button onClick={() => setPlaying(!playing)}>{playing ? "Pause" : "Play day"}</button>
+              <button onClick={togglePlayback}>{playing ? "Pause" : "Play day"}</button>
               <button onClick={() => { setPlaying(false); setClock(qatarDateTime(new Date())); }}>Now</button>
             </div>
             <dl className={styles.stats}>
