@@ -40,8 +40,9 @@ function addPreviewLayer(style: StyleSpecification) {
   style.layers = style.layers.filter(layer =>
     layer.type !== "fill-extrusion" || layer["source-layer"] !== "building");
   if (buildingLayer.type === "fill") delete buildingLayer.maxzoom;
-  const label = style.layers.findIndex(layer => layer.type === "symbol");
-  style.layers.splice(label < 0 ? style.layers.length : label, 0, {
+  let position = style.layers.length;
+  while (position > 0 && style.layers[position - 1].type === "symbol") position--;
+  style.layers.splice(position, 0, {
     id: previewLayer, type: "fill-extrusion", source: buildingLayer.source,
     "source-layer": "building", minzoom: 14,
     filter: ["!=", ["to-string", ["get", "hide_3d"]], "true"],
@@ -85,7 +86,7 @@ function addLayers(map: MapLibreMap) {
     'Building data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>' });
   map.addSource("qpath-shadows", { type: "geojson", data: emptyShadow });
   map.addLayer({ id: "qpath-shadow", type: "fill", source: "qpath-shadows",
-    paint: { "fill-color": "#373758", "fill-opacity": 0.38 } }, map.getLayer(previewLayer) ? previewLayer : undefined);
+    paint: { "fill-color": "#292944", "fill-opacity": 0.58 } }, map.getLayer(previewLayer) ? previewLayer : undefined);
   map.addLayer({ id: "qpath-outline", type: "fill", source: "qpath-buildings",
     paint: { "fill-color": "#c4a27a", "fill-opacity": 0.72, "fill-outline-color": "#64472e" } });
   map.addLayer({ id: "qpath-volume", type: "fill-extrusion", source: "qpath-buildings",
@@ -110,7 +111,7 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   const [dataStatus, setDataStatus] = useState("");
   const [tileBuildings, setTileBuildings] = useState<Building[]>(bundledBuildings);
   const [selected, setSelected] = useState<Building["properties"]>();
-  const [clock, setClock] = useState(initialClock);
+  const [clock, setClock] = useState({ ...initialClock, minute: 9 * 60 });
   const [playing, setPlaying] = useState(false);
   const [is3d, setIs3d] = useState(true);
   const [showShadows, setShowShadows] = useState(true);
@@ -374,7 +375,9 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
             <p role="status">{shadowStatus || (sun.status === "night" ? "Sun below the horizon." :
               sun.status === "low-sun" ? "Shadows are omitted below 5° solar elevation." :
               !detail ? "Zoom in to calculate shadows." :
-              casters.length === 0 ? "No building heights loaded for shadows in this view." : "Flat-ground estimates based on available heights.")}</p>
+              casters.length === 0 ? "No building heights loaded for shadows in this view." :
+              shadow.coordinates.length === 0 && showShadows ? "Calculating ground shadows…" :
+              "Flat-ground estimates based on available heights.")}</p>
           </section>
           <section>
             <h2>Building data</h2>
