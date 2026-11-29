@@ -102,6 +102,7 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   const worker = useRef<Worker | null>(null);
   const requestId = useRef(0);
   const [styleVersion, setStyleVersion] = useState(0);
+  const [mapAttempt, setMapAttempt] = useState(0);
   const [mapStatus, setMapStatus] = useState("");
   const [previewCasters, setPreviewCasters] = useState<Building[]>([]);
   const [previewAvailable, setPreviewAvailable] = useState(false);
@@ -126,13 +127,19 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
 
   useEffect(() => {
     if (!container.current) return;
+    setMapStatus("");
+    setBasemap("Loading basemap…");
+    setPreviewAvailable(false);
+    setPreviewCasters([]);
+    setShadow(emptyShadow);
+    const fallbackStyle: StyleSpecification = { version: 8, sources: {}, layers: [
+      { id: "background", type: "background", paint: { "background-color": "#e8e3d9" } },
+    ] };
     let instance: MapLibreMap;
     try {
       instance = new maplibre.Map({
         container: container.current,
-        style: { version: 8, sources: {}, layers: [
-          { id: "background", type: "background", paint: { "background-color": "#e8e3d9" } },
-        ] },
+        style: fallbackStyle,
         center: westBay, zoom: 15.5, pitch: 54, bearing: -22, maxPitch: 65,
         maxBounds: [[50.55, 24.4], [52.05, 26.52]],
         attributionControl: { compact: true },
@@ -151,6 +158,21 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
     };
     instance.addControl(new maplibre.NavigationControl({ visualizePitch: true }), "top-right");
     instance.on("moveend", updateView);
+    const resize = new ResizeObserver(() => instance.resize());
+    resize.observe(container.current);
+    instance.on("webglcontextlost", () => setMapStatus("The map graphics stopped. Reload the map to try again."));
+    instance.on("webglcontextrestored", () => setMapStatus(""));
+    let loadingStreetMap = true;
+    let streetStyleApplied = false;
+    const useFallback = () => {
+      if (!loadingStreetMap) return;
+      loadingStreetMap = false;
+      controller.abort();
+      setBasemap("Street map unavailable. Showing the City Center Doha outline.");
+      setPreviewAvailable(false);
+      if (streetStyleApplied) instance.setStyle(fallbackStyle, { diff: false });
+    };
+    const timeout = window.setTimeout(useFallback, 12000);
     instance.on("style.load", () => {
       addLayers(instance);
       setStyleVersion(version => version + 1);
@@ -168,22 +190,37 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
         const style = await response.json() as StyleSpecification;
         if (controller.signal.aborted) return;
         const hasPreview = addPreviewLayer(style);
-        instance.once("style.load", () => {
+        Object.values(style.sources).forEach(source => {
+          if (source.type === "vector" && source.url) source.url = new URL(source.url, response.url || baseStyle).href;
+        });
+        const vectorSources = Object.keys(style.sources).filter(id => style.sources[id].type === "vector");
+        instance.on("sourcedata", event => {
+          if (!loadingStreetMap || !streetStyleApplied || !event.tile ||
+              !vectorSources.includes(event.sourceId)) return;
+          loadingStreetMap = false;
+          window.clearTimeout(timeout);
           setBasemap("");
           setPreviewAvailable(hasPreview);
         });
+        if (!vectorSources.length) {
+          useFallback();
+          return;
+        }
+        streetStyleApplied = true;
         instance.setStyle(style, { diff: false });
       })
       .catch(() => {
-        if (!controller.signal.aborted) setBasemap("Street basemap unavailable");
+        if (!controller.signal.aborted) useFallback();
       });
     return () => {
+      window.clearTimeout(timeout);
+      resize.disconnect();
       controller.abort();
       search.current?.abort();
       instance.remove();
       map.current = null;
     };
-  }, []);
+  }, [mapAttempt]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -330,6 +367,10 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
           </div>
           {(mapStatus || basemap || !detail) && <div className={styles.mapNote}>
             {mapStatus || basemap || "Zoom in to load building detail."}
+            {(mapStatus || basemap.startsWith("Street map unavailable")) && <button onClick={() => {
+              setIs3d(true);
+              setMapAttempt(attempt => attempt + 1);
+            }}>Reload map</button>}
           </div>}
         </section>
         <aside className={styles.sidebar}>
@@ -375,8 +416,8 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
             <p role="status">{shadowStatus || (sun.status === "night" ? "Sun below the horizon." :
               sun.status === "low-sun" ? "Shadows are omitted below 5° solar elevation." :
               !detail ? "Zoom in to calculate shadows." :
-              casters.length === 0 ? "No building heights loaded for shadows in this view." :
-              shadow.coordinates.length === 0 && showShadows ? "Calculating ground shadows…" :
+              !casters.some(building => building.properties.height !== null) ? "No building heights loaded for shadows in this view." :
+              shadow.coordinates.length === 0 && showShadows ? "No ground shadows available for this view yet." :
               "Flat-ground estimates based on available heights.")}</p>
           </section>
           <section>
