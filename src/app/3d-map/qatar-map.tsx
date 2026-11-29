@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import maplibre, { type GeoJSONSource, type Map as MapLibreMap } from "maplibre-gl";
+import maplibre, { type ExpressionSpecification, type GeoJSONSource, type Map as MapLibreMap, type StyleSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { buildingsCollection, bundledBuildings, tileKeys, westBay,
   type Bounds, type Building, type BuildingManifest, type Buildings, type Point } from "@/services/3d-map/buildings";
@@ -11,6 +11,9 @@ import type { calculateShadows } from "@/services/3d-map/shadows";
 import styles from "./qatar-map.module.css";
 
 const baseStyle = "https://tiles.openfreemap.org/styles/liberty";
+const previewLayer = "qpath-preview-buildings";
+const demoHeight = 8;
+const previewHeight: ExpressionSpecification = ["max", 4, ["coalesce", ["get", "render_height"], demoHeight]];
 const dataRoot = "/qatar-buildings";
 const empty = buildingsCollection([]);
 const emptyShadow: ReturnType<typeof calculateShadows>["geometry"] = { type: "MultiPolygon" as const, coordinates: [] };
@@ -29,12 +32,60 @@ async function getTile(key: string) {
   return tile;
 }
 
+function addPreviewLayer(style: StyleSpecification) {
+  const buildingLayer = style.layers.find(layer =>
+    "source-layer" in layer && layer["source-layer"] === "building");
+  if (!buildingLayer || !("source" in buildingLayer)) return false;
+
+  style.layers = style.layers.filter(layer =>
+    layer.type !== "fill-extrusion" || layer["source-layer"] !== "building");
+  if (buildingLayer.type === "fill") delete buildingLayer.maxzoom;
+  const label = style.layers.findIndex(layer => layer.type === "symbol");
+  style.layers.splice(label < 0 ? style.layers.length : label, 0, {
+    id: previewLayer, type: "fill-extrusion", source: buildingLayer.source,
+    "source-layer": "building", minzoom: 14,
+    filter: ["!=", ["to-string", ["get", "hide_3d"]], "true"],
+    paint: {
+      "fill-extrusion-height": previewHeight,
+      "fill-extrusion-base": ["min", previewHeight, ["max", 0, ["coalesce", ["get", "render_min_height"], 0]]],
+      "fill-extrusion-color": ["interpolate", ["linear"], previewHeight, 0, "#e5d6c3", 150, "#fff7e8"],
+      "fill-extrusion-opacity": 1,
+    },
+  });
+  return true;
+}
+
+function getPreviewCasters(map: MapLibreMap): Building[] {
+  const layer = map.getLayer(previewLayer);
+  if (!layer || !("source" in layer) || typeof layer.source !== "string") return [];
+  const unique = new Map<string, Building>();
+  for (const feature of map.querySourceFeatures(layer.source, { sourceLayer: "building" })) {
+    const { geometry, properties } = feature;
+    if (String(properties.hide_3d) === "true" ||
+        (geometry.type !== "Polygon" && geometry.type !== "MultiPolygon")) continue;
+    const id = JSON.stringify(geometry.coordinates);
+    if (unique.has(id)) continue;
+    const height = Math.max(4, properties.render_height ?? demoHeight);
+    const base = Math.min(height, Math.max(0, properties.render_min_height ?? 0));
+    if (!Number.isFinite(height) || !Number.isFinite(base) || base >= height) continue;
+    unique.set(id, {
+      type: "Feature", geometry,
+      properties: {
+        id: String(unique.size), name: "", dataset: "OpenFreeMap", sourceId: "",
+        sourceUrl: "https://openfreemap.org/", license: "ODbL-1.0", timestamp: null,
+        method: "estimated", height, base, part: base > 0,
+      },
+    });
+  }
+  return [...unique.values()];
+}
+
 function addLayers(map: MapLibreMap) {
   map.addSource("qpath-buildings", { type: "geojson", data: empty, attribution:
     'Building data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>' });
   map.addSource("qpath-shadows", { type: "geojson", data: emptyShadow });
   map.addLayer({ id: "qpath-shadow", type: "fill", source: "qpath-shadows",
-    paint: { "fill-color": "#373758", "fill-opacity": 0.38 } });
+    paint: { "fill-color": "#373758", "fill-opacity": 0.38 } }, map.getLayer(previewLayer) ? previewLayer : undefined);
   map.addLayer({ id: "qpath-outline", type: "fill", source: "qpath-buildings",
     paint: { "fill-color": "#c4a27a", "fill-opacity": 0.72, "fill-outline-color": "#64472e" } });
   map.addLayer({ id: "qpath-volume", type: "fill-extrusion", source: "qpath-buildings",
@@ -51,6 +102,8 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   const requestId = useRef(0);
   const [styleVersion, setStyleVersion] = useState(0);
   const [mapStatus, setMapStatus] = useState("");
+  const [previewCasters, setPreviewCasters] = useState<Building[]>([]);
+  const [previewAvailable, setPreviewAvailable] = useState(false);
   const [basemap, setBasemap] = useState("Loading basemap…");
   const [view, setView] = useState<{ bounds: Bounds; center: Point; zoom: number }>();
   const [manifest, setManifest] = useState<BuildingManifest>();
@@ -111,9 +164,13 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
     fetch(baseStyle, { signal: controller.signal })
       .then(async response => {
         if (!response.ok) throw new Error("Basemap unavailable");
-        const style = await response.json();
+        const style = await response.json() as StyleSpecification;
         if (controller.signal.aborted) return;
-        instance.once("style.load", () => setBasemap(""));
+        const hasPreview = addPreviewLayer(style);
+        instance.once("style.load", () => {
+          setBasemap("");
+          setPreviewAvailable(hasPreview);
+        });
         instance.setStyle(style, { diff: false });
       })
       .catch(() => {
@@ -187,13 +244,26 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   }, []);
 
   useEffect(() => {
+    const instance = map.current;
+    if (!instance || !previewAvailable || manifest || !detail) return;
+    const refresh = () => {
+      const next = getPreviewCasters(instance);
+      setPreviewCasters(previous => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+    };
+    instance.on("idle", refresh);
+    refresh();
+    return () => { instance.off("idle", refresh); };
+  }, [previewAvailable, manifest, detail, view, styleVersion]);
+
+  const casters = manifest || !previewAvailable ? buildings.features : previewCasters;
+  useEffect(() => {
     const id = ++requestId.current;
     if (!showShadows || !detail || sun.status !== "daylight") return;
     const timer = window.setTimeout(() => {
-      worker.current?.postMessage({ id, args: [buildings.features, sun, view?.center ?? westBay, view?.bounds] });
+      worker.current?.postMessage({ id, args: [casters, sun, view?.center ?? westBay, view?.bounds] });
     }, 85);
     return () => window.clearTimeout(timer);
-  }, [buildings, detail, showShadows, sun, view]);
+  }, [casters, detail, showShadows, sun, view]);
 
   useEffect(() => {
     const source = map.current?.getSource("qpath-buildings") as GeoJSONSource | undefined;
@@ -203,10 +273,13 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   useEffect(() => {
     const source = map.current?.getSource("qpath-shadows") as GeoJSONSource | undefined;
     source?.setData(detail && showShadows && sun.status === "daylight" ? shadow : emptyShadow);
+    if (map.current?.getLayer(previewLayer)) {
+      map.current.setLayoutProperty(previewLayer, "visibility", is3d && !manifest ? "visible" : "none");
+    }
     if (map.current?.getLayer("qpath-volume")) {
       map.current.setLayoutProperty("qpath-volume", "visibility", is3d ? "visible" : "none");
     }
-  }, [detail, is3d, shadow, showShadows, styleVersion, sun.status]);
+  }, [detail, is3d, manifest, shadow, showShadows, styleVersion, sun.status]);
 
   useEffect(() => {
     if (!playing) return;
@@ -301,10 +374,11 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
             <p role="status">{shadowStatus || (sun.status === "night" ? "Sun below the horizon." :
               sun.status === "low-sun" ? "Shadows are omitted below 5° solar elevation." :
               !detail ? "Zoom in to calculate shadows." :
-              !known ? "No known building heights in this view." : "Flat-ground estimates based on available heights.")}</p>
+              casters.length === 0 ? "No building heights loaded for shadows in this view." : "Flat-ground estimates based on available heights.")}</p>
           </section>
           <section>
             <h2>Building data</h2>
+            {previewAvailable && !manifest && <p>3D preview uses OpenFreeMap footprints and approximate heights. Buildings with missing tile heights use an 8 m demo height. Shadows use these same approximate heights and the buildings loaded by the map.</p>}
             <p>{total.toLocaleString()} source footprint{total === 1 ? "" : "s"} · {(counts?.unknown ?? 1).toLocaleString()} without heights</p>
             <p>{manifest ? "Imported OSM extract" : "Bundled City Center Doha outline"} · {known} usable heights loaded</p>
             {counts && <p>{counts.measured} measured · {counts.reported} reported · {counts.estimated} estimated</p>}
