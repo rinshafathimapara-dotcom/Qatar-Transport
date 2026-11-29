@@ -7,6 +7,7 @@ export function calculateShadows(
   sun: ReturnType<typeof solarPosition>,
   origin: Point,
   viewport?: Bounds,
+  merge = true,
 ) {
   if (!origin.every(Number.isFinite) || Math.abs(origin[0]) > 180 || Math.abs(origin[1]) >= 90) {
     throw new RangeError("Invalid shadow projection origin");
@@ -60,14 +61,14 @@ export function calculateShadows(
   }
   // Bound argument counts during large neighbourhood sweeps.
   let batches: (MultiPolygon | Polygon)[] = pieces;
-  while (batches.length > 1) {
+  while (merge && batches.length > 1) {
     const next: MultiPolygon[] = [];
     for (let i = 0; i < batches.length; i += 64) {
       next.push(polygonClipping.union(batches[i], ...batches.slice(i + 1, i + 64)));
     }
     batches = next;
   }
-  const merged = batches.length ? polygonClipping.union(batches[0]) : [];
+  const merged = merge ? (batches.length ? polygonClipping.union(batches[0]) : []) : pieces;
   const coordinates: MultiPolygon = merged.map(polygon => polygon.map(ring =>
     ring.map(([x, y]) => [x / eastScale + origin[0], y / northScale + origin[1]])));
   return {

@@ -101,6 +101,8 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   const map = useRef<MapLibreMap | null>(null);
   const worker = useRef<Worker | null>(null);
   const requestId = useRef(0);
+  const shadowBusy = useRef(false);
+  const queuedShadow = useRef<{ id: number; args: Parameters<typeof calculateShadows> } | null>(null);
   const [styleVersion, setStyleVersion] = useState(0);
   const [mapAttempt, setMapAttempt] = useState(0);
   const [mapStatus, setMapStatus] = useState("");
@@ -270,12 +272,22 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
       instance.onmessage = ({ data }: MessageEvent<{
         id: number; result?: ReturnType<typeof calculateShadows>; error?: string;
       }>) => {
-        if (data.id !== requestId.current) return;
-        setShadow(data.result?.geometry ?? emptyShadow);
-        setShadowStatus(data.error ?? "");
+        if (data.id === requestId.current || (data.result && queuedShadow.current)) {
+          setShadow(data.result?.geometry ?? emptyShadow);
+          setShadowStatus(data.error ?? "");
+        }
+        const next = queuedShadow.current;
+        queuedShadow.current = null;
+        shadowBusy.current = next !== null;
+        if (next) instance.postMessage(next);
       };
       instance.onerror = () => setShadowStatus("Shadow worker unavailable.");
-      return () => { instance.terminate(); worker.current = null; };
+      return () => {
+        instance.terminate();
+        worker.current = null;
+        shadowBusy.current = false;
+        queuedShadow.current = null;
+      };
     } catch {
       setShadowStatus("Shadow worker unavailable.");
     }
@@ -296,10 +308,22 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   const casters = manifest || !previewAvailable ? buildings.features : previewCasters;
   useEffect(() => {
     const id = ++requestId.current;
-    if (!showShadows || !detail || sun.status !== "daylight") return;
-    const timer = window.setTimeout(() => {
-      worker.current?.postMessage({ id, args: [casters, sun, view?.center ?? westBay, view?.bounds] });
-    }, 85);
+    queuedShadow.current = null;
+    if (!worker.current || !showShadows || !detail || sun.status !== "daylight") return;
+    const submit = (merge: boolean) => {
+      const instance = worker.current;
+      if (!instance) return;
+      const job = { id, args: [casters, sun, view?.center ?? westBay, view?.bounds, merge] as Parameters<typeof calculateShadows> };
+      if (shadowBusy.current) {
+        queuedShadow.current = job;
+      } else {
+        shadowBusy.current = true;
+        instance.postMessage(job);
+      }
+    };
+    // Draw projected pieces immediately. Merge overlapping pieces once the time settles.
+    submit(false);
+    const timer = window.setTimeout(() => submit(true), 220);
     return () => window.clearTimeout(timer);
   }, [casters, detail, showShadows, sun, view]);
 
@@ -311,13 +335,16 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   useEffect(() => {
     const source = map.current?.getSource("qpath-shadows") as GeoJSONSource | undefined;
     source?.setData(detail && showShadows && sun.status === "daylight" ? shadow : emptyShadow);
+  }, [detail, shadow, showShadows, styleVersion, sun.status]);
+
+  useEffect(() => {
     if (map.current?.getLayer(previewLayer)) {
       map.current.setLayoutProperty(previewLayer, "visibility", is3d && !manifest ? "visible" : "none");
     }
     if (map.current?.getLayer("qpath-volume")) {
       map.current.setLayoutProperty("qpath-volume", "visibility", is3d ? "visible" : "none");
     }
-  }, [detail, is3d, manifest, shadow, showShadows, styleVersion, sun.status]);
+  }, [is3d, manifest, styleVersion]);
 
   useEffect(() => {
     if (!playing) return;
