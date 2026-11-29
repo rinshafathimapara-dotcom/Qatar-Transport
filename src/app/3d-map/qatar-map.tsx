@@ -12,8 +12,10 @@ import styles from "./qatar-map.module.css";
 
 const baseStyle = "https://tiles.openfreemap.org/styles/liberty";
 const previewLayer = "qpath-preview-buildings";
-const demoHeight = 8;
-const previewHeight: ExpressionSpecification = ["max", 4, ["coalesce", ["get", "render_height"], demoHeight]];
+// The tile schema can supply a generic low height even when a building is untagged.
+const minimumPreviewHeight = 8;
+const previewHeight: ExpressionSpecification = ["number", ["get", "render_height"], 0];
+const previewBase: ExpressionSpecification = ["number", ["get", "render_min_height"], 0];
 const dataRoot = "/qatar-buildings";
 const empty = buildingsCollection([]);
 const emptyShadow: ReturnType<typeof calculateShadows>["geometry"] = { type: "MultiPolygon" as const, coordinates: [] };
@@ -39,16 +41,19 @@ function addPreviewLayer(style: StyleSpecification) {
 
   style.layers = style.layers.filter(layer =>
     layer.type !== "fill-extrusion" || layer["source-layer"] !== "building");
-  if (buildingLayer.type === "fill") delete buildingLayer.maxzoom;
   let position = style.layers.length;
   while (position > 0 && style.layers[position - 1].type === "symbol") position--;
   style.layers.splice(position, 0, {
     id: previewLayer, type: "fill-extrusion", source: buildingLayer.source,
     "source-layer": "building", minzoom: 14,
-    filter: ["!=", ["to-string", ["get", "hide_3d"]], "true"],
+    filter: ["all",
+      ["!", ["has", "hide_3d"]],
+      [">", previewHeight, minimumPreviewHeight],
+      ["<=", previewBase, 0],
+    ],
     paint: {
       "fill-extrusion-height": previewHeight,
-      "fill-extrusion-base": ["min", previewHeight, ["max", 0, ["coalesce", ["get", "render_min_height"], 0]]],
+      "fill-extrusion-base": 0,
       "fill-extrusion-color": ["interpolate", ["linear"], previewHeight, 0, "#e5d6c3", 150, "#fff7e8"],
       "fill-extrusion-opacity": 1,
     },
@@ -62,19 +67,20 @@ function getPreviewCasters(map: MapLibreMap): Building[] {
   const unique = new Map<string, Building>();
   for (const feature of map.querySourceFeatures(layer.source, { sourceLayer: "building" })) {
     const { geometry, properties } = feature;
-    if (String(properties.hide_3d) === "true" ||
+    if ("hide_3d" in properties ||
         (geometry.type !== "Polygon" && geometry.type !== "MultiPolygon")) continue;
     const id = JSON.stringify(geometry.coordinates);
     if (unique.has(id)) continue;
-    const height = Math.max(4, properties.render_height ?? demoHeight);
-    const base = Math.min(height, Math.max(0, properties.render_min_height ?? 0));
-    if (!Number.isFinite(height) || !Number.isFinite(base) || base >= height) continue;
+    const height = properties.render_height;
+    const base = typeof properties.render_min_height === "number" ? properties.render_min_height : 0;
+    if (typeof height !== "number" || !Number.isFinite(height) ||
+        height <= minimumPreviewHeight || base > 0) continue;
     unique.set(id, {
       type: "Feature", geometry,
       properties: {
         id: String(unique.size), name: "", dataset: "OpenFreeMap", sourceId: "",
         sourceUrl: "https://openfreemap.org/", license: "ODbL-1.0", timestamp: null,
-        method: "estimated", height, base, part: base > 0,
+        method: "estimated", height, base: 0, part: false,
       },
     });
   }
@@ -381,7 +387,7 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
           </section>
           <section>
             <h2>Building data</h2>
-            {previewAvailable && !manifest && <p>3D preview uses OpenFreeMap footprints and approximate heights. Buildings with missing tile heights use an 8 m demo height. Shadows use these same approximate heights and the buildings loaded by the map.</p>}
+            {previewAvailable && !manifest && <p>3D preview uses OpenFreeMap footprints and approximate heights. The skyline and shadows include ground-level models taller than 8 m in the tile data.</p>}
             <p>{total.toLocaleString()} source footprint{total === 1 ? "" : "s"} · {(counts?.unknown ?? 1).toLocaleString()} without heights</p>
             <p>{manifest ? "Imported OSM extract" : "Bundled City Center Doha outline"} · {known} usable heights loaded</p>
             {counts && <p>{counts.measured} measured · {counts.reported} reported · {counts.estimated} estimated</p>}
