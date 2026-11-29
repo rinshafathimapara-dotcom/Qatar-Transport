@@ -414,6 +414,20 @@ small {
   font-size: 10px;
   color: var(--muted);
 }
+.hero-map-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #f0f2ec;
+  color: #23483d;
+  font-size: 13px;
+  font-weight: 700;
+}
+.hero-map-link:hover {
+  background: #dce9df;
+}
 .quick-places button {
   display: flex;
   align-items: center;

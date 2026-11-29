@@ -1021,6 +1021,9 @@ export default function MobilityApp({
                 {planner}
 
                 <div className="quick-places">
+                  <Link href="/3d-map" className="hero-map-link">
+                    3D Map <ArrowUpRight size={15} aria-hidden="true" />
+                  </Link>
                   <span>A little inspiration</span>
                   {(data?.places || []).slice(2, 4).map((p) => (
                     <button
