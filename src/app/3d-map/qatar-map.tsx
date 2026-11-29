@@ -72,13 +72,15 @@ function getPreviewCasters(map: MapLibreMap): Building[] {
     unique.set(id, {
       type: "Feature", geometry,
       properties: {
-        id: String(unique.size), name: "", dataset: "OpenFreeMap", sourceId: "",
+        id: "", name: "", dataset: "OpenFreeMap", sourceId: "",
         sourceUrl: "https://openfreemap.org/", license: "ODbL-1.0", timestamp: null,
         method: "estimated", height, base, part: base > 0,
       },
     });
   }
-  return [...unique.values()];
+  return [...unique.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, building]) => building);
 }
 
 function addLayers(map: MapLibreMap) {
@@ -274,7 +276,7 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
         id: number; result?: ReturnType<typeof calculateShadows>; error?: string;
       }>) => {
         if (data.id === requestId.current || (data.result && queuedShadow.current)) {
-          setShadow(data.result?.geometry ?? emptyShadow);
+          if (data.result) setShadow(data.result.geometry);
           setShadowStatus(data.error ?? "");
         }
         const next = queuedShadow.current;
@@ -311,10 +313,10 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
     const id = ++requestId.current;
     queuedShadow.current = null;
     if (!worker.current || !showShadows || !detail || sun.status !== "daylight") return;
-    const submit = (merge: boolean) => {
+    const submit = () => {
       const instance = worker.current;
       if (!instance) return;
-      const job = { id, args: [casters, sun, view?.center ?? westBay, view?.bounds, merge] as Parameters<typeof calculateShadows> };
+      const job = { id, args: [casters, sun, view?.center ?? westBay, view?.bounds, false] as Parameters<typeof calculateShadows> };
       if (shadowBusy.current) {
         queuedShadow.current = job;
       } else {
@@ -322,12 +324,9 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
         instance.postMessage(job);
       }
     };
-    // Draw projected pieces immediately. Merge overlapping pieces once the time settles.
-    submit(false);
-    if (playing) return;
-    const timer = window.setTimeout(() => submit(true), 220);
-    return () => window.clearTimeout(timer);
-  }, [casters, detail, playing, showShadows, sun, view]);
+    // Keep one representation during scrubbing, playback, and pause.
+    submit();
+  }, [casters, detail, showShadows, sun, view]);
 
   useEffect(() => {
     const source = map.current?.getSource("qpath-buildings") as GeoJSONSource | undefined;
