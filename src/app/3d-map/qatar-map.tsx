@@ -22,7 +22,12 @@ const destinations: { name: string; center: Point }[] = [
   { name: "Mesaieed", center: [51.553, 24.991] },
   { name: "Al Ruwais", center: [51.216, 26.133] },
 ];
-const previewHeight: ExpressionSpecification = ["number", ["get", "render_height"], defaultBuildingHeight];
+// OpenMapTiles also encodes its generic fallback as 5 m.
+const tileFallbackHeight = 5;
+const tileHeight: ExpressionSpecification = ["number", ["get", "render_height"], defaultBuildingHeight];
+const previewHeight: ExpressionSpecification = [
+  "case", ["==", tileHeight, tileFallbackHeight], defaultBuildingHeight, tileHeight,
+];
 const dataRoot = "/qatar-buildings";
 const empty = buildingsCollection([]);
 const emptyShadow: ReturnType<typeof calculateShadows>["geometry"] = { type: "MultiPolygon" as const, coordinates: [] };
@@ -75,7 +80,9 @@ function getPreviewCasters(map: MapLibreMap): Building[] {
         (geometry.type !== "Polygon" && geometry.type !== "MultiPolygon")) continue;
     const id = JSON.stringify(geometry.coordinates);
     if (unique.has(id)) continue;
-    const height = typeof properties.render_height === "number" ? properties.render_height : defaultBuildingHeight;
+    const rawHeight = properties.render_height;
+    const height = typeof rawHeight === "number" && rawHeight !== tileFallbackHeight
+      ? rawHeight : defaultBuildingHeight;
     const base = Math.min(height, Math.max(0, properties.render_min_height ?? 0));
     if (!Number.isFinite(height) || !Number.isFinite(base) || base >= height) continue;
     unique.set(id, {
@@ -504,7 +511,7 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
           <section>
             <h2>Building data</h2>
             <p>Demo heights and shadows are illustrative. Coverage depends on which buildings are mapped.</p>
-            {previewAvailable && !manifest && <p>Qatar-wide prototype using OpenFreeMap footprints. Tile heights can be approximate. Footprints without a tile height use a 6 m demo estimate.</p>}
+            {previewAvailable && !manifest && <p>Qatar-wide prototype using OpenFreeMap footprints. Tile heights can be approximate. Missing tile heights and 5 m tile defaults use a 9 m demo estimate.</p>}
             <p>{total.toLocaleString()} source footprint{total === 1 ? "" : "s"} · {(counts?.unknown ?? 1).toLocaleString()} without heights</p>
             <p>{manifest ? "Imported OSM extract" : "Bundled City Center Doha outline"} · {known} usable heights loaded</p>
             {counts && <p>{counts.measured} measured · {counts.reported} reported · {counts.estimated} estimated</p>}

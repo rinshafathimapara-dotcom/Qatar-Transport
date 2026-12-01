@@ -49,8 +49,8 @@ export const bundledBuildings: Building[] = [{
   },
 }];
 
-// Approximate two low-rise storeys. Keep the underlying source record unchanged.
-export const defaultBuildingHeight = 6;
+// Prototype estimate for a low-rise building. Keep the underlying source record unchanged.
+export const defaultBuildingHeight = 9;
 
 export function withDemoHeight(building: Building): Building {
   if (building.properties.height !== null) return building;
