@@ -16,6 +16,7 @@ export type Building = Feature<Polygon | MultiPolygon, {
   base: number;
   method: HeightMethod;
   part: boolean;
+  demoHeight?: boolean;
 }>;
 export type Buildings = FeatureCollection<Polygon | MultiPolygon, Building["properties"]>;
 export type BuildingManifest = {
@@ -47,6 +48,23 @@ export const bundledBuildings: Building[] = [{
     part: false,
   },
 }];
+
+// Approximate two low-rise storeys. Keep the underlying source record unchanged.
+export const defaultBuildingHeight = 6;
+
+export function withDemoHeight(building: Building): Building {
+  if (building.properties.height !== null) return building;
+  return {
+    ...building,
+    properties: {
+      ...building.properties,
+      height: defaultBuildingHeight,
+      base: 0,
+      method: "estimated",
+      demoHeight: true,
+    },
+  };
+}
 
 export const buildingsCollection = (features: Building[]): Buildings => ({
   type: "FeatureCollection", features,

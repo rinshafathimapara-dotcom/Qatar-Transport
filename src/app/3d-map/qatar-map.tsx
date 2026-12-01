@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import maplibre, { type ExpressionSpecification, type GeoJSONSource, type Map as MapLibreMap, type StyleSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { buildingsCollection, bundledBuildings, tileKeys, westBay,
+import { buildingsCollection, bundledBuildings, defaultBuildingHeight, tileKeys, westBay, withDemoHeight,
   type Bounds, type Building, type BuildingManifest, type Buildings, type Point } from "@/services/3d-map/buildings";
 import { minimumSolarElevation, qatarDateTime, qatarInstant, qatarZone, solarPosition } from "@/services/3d-map/solar";
 import type { calculateShadows } from "@/services/3d-map/shadows";
@@ -12,8 +12,17 @@ import styles from "./qatar-map.module.css";
 
 const baseStyle = "https://tiles.openfreemap.org/styles/liberty";
 const previewLayer = "qpath-preview-buildings";
-const demoHeight = 8;
-const previewHeight: ExpressionSpecification = ["max", 4, ["coalesce", ["get", "render_height"], demoHeight]];
+const destinations: { name: string; center: Point }[] = [
+  { name: "West Bay", center: westBay },
+  { name: "Al Rayyan", center: [51.42, 25.29] },
+  { name: "Lusail", center: [51.509, 25.405] },
+  { name: "Al Wakrah", center: [51.606, 25.171] },
+  { name: "Al Khor", center: [51.503, 25.683] },
+  { name: "Dukhan", center: [50.787, 25.427] },
+  { name: "Mesaieed", center: [51.553, 24.991] },
+  { name: "Al Ruwais", center: [51.216, 26.133] },
+];
+const previewHeight: ExpressionSpecification = ["number", ["get", "render_height"], defaultBuildingHeight];
 const dataRoot = "/qatar-buildings";
 const empty = buildingsCollection([]);
 const emptyShadow: ReturnType<typeof calculateShadows>["geometry"] = { type: "MultiPolygon" as const, coordinates: [] };
@@ -66,7 +75,7 @@ function getPreviewCasters(map: MapLibreMap): Building[] {
         (geometry.type !== "Polygon" && geometry.type !== "MultiPolygon")) continue;
     const id = JSON.stringify(geometry.coordinates);
     if (unique.has(id)) continue;
-    const height = Math.max(4, properties.render_height ?? demoHeight);
+    const height = typeof properties.render_height === "number" ? properties.render_height : defaultBuildingHeight;
     const base = Math.min(height, Math.max(0, properties.render_min_height ?? 0));
     if (!Number.isFinite(height) || !Number.isFinite(base) || base >= height) continue;
     unique.set(id, {
@@ -266,7 +275,9 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
   }, [manifest, view]);
 
   const detail = (view?.zoom ?? 15.5) >= detailZoom;
-  const buildings = useMemo(() => buildingsCollection(detail ? tileBuildings : []), [detail, tileBuildings]);
+  const buildings = useMemo(() => buildingsCollection(
+    detail && (manifest || !previewAvailable) ? tileBuildings.map(withDemoHeight) : [],
+  ), [detail, manifest, previewAvailable, tileBuildings]);
 
   useEffect(() => {
     try {
@@ -432,6 +443,16 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
         <aside className={styles.sidebar}>
           <section>
             <h2>Find a place</h2>
+            <label>
+              Jump to a city
+              <select value="" onChange={event => {
+                const destination = destinations.find(place => place.name === event.target.value);
+                if (destination) map.current?.flyTo({ center: destination.center, zoom: 15.5 });
+              }}>
+                <option value="">Choose a city</option>
+                {destinations.map(place => <option key={place.name}>{place.name}</option>)}
+              </select>
+            </label>
             <form className={styles.search} onSubmit={findLocation}>
               <input aria-label="Location in Qatar" placeholder="Search Qatar" value={query} onChange={event => setQuery(event.target.value)} />
               <button type="submit">Search</button>
@@ -482,14 +503,15 @@ export default function QatarMap({ initialClock }: { initialClock: ReturnType<ty
           </section>
           <section>
             <h2>Building data</h2>
-            {previewAvailable && !manifest && <p>3D preview uses OpenFreeMap footprints and approximate heights. Buildings with missing tile heights use an 8 m demo height. Shadows use these same approximate heights and the buildings loaded by the map.</p>}
+            <p>Demo heights and shadows are illustrative. Coverage depends on which buildings are mapped.</p>
+            {previewAvailable && !manifest && <p>Qatar-wide prototype using OpenFreeMap footprints. Tile heights can be approximate. Footprints without a tile height use a 6 m demo estimate.</p>}
             <p>{total.toLocaleString()} source footprint{total === 1 ? "" : "s"} · {(counts?.unknown ?? 1).toLocaleString()} without heights</p>
             <p>{manifest ? "Imported OSM extract" : "Bundled City Center Doha outline"} · {known} usable heights loaded</p>
             {counts && <p>{counts.measured} measured · {counts.reported} reported · {counts.estimated} estimated</p>}
             {dataStatus && <p role="status">{dataStatus}</p>}
             {selected ? <>
               <h3>{selected.name || "Building"}</h3>
-              <p>{selected.method === "unknown" ? "Height unknown" : `${selected.height} m · ${selected.method}`}</p>
+              <p>{selected.method === "unknown" ? "Height unknown" : `${selected.height} m · ${selected.demoHeight ? "demo estimate" : selected.method}`}</p>
               <p><a href={selected.sourceUrl} target="_blank" rel="noreferrer">{selected.dataset} {selected.sourceId}</a>
                 {" · "}{selected.license}</p>
             </> : <p>Select a building to see its source and height.</p>}
